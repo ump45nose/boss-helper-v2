@@ -408,9 +408,11 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
       data.state.delivery = { ...(data.state.delivery ?? {}), resumeImageSent: true }
       logger.info('自动图片简历发送成功', { jobKey: data.jobData.key })
       return { sent: true }
-    } catch {
-      logger.error('自动图片简历发送失败', { jobKey: data.jobData.key })
-      return { sent: false, reason: '图片简历发送失败，已停止后续岗位', stop: true }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '未知错误'
+      // 只记录受控错误摘要，便于区分上传、编码和 MQTT 阶段；不记录图片、令牌或响应正文。
+      logger.error('自动图片简历发送失败', { jobKey: data.jobData.key, message })
+      return { sent: false, reason: `${message}，已停止后续岗位`, stop: true }
     }
   }
 

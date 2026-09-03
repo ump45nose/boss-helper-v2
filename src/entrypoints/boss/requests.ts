@@ -204,7 +204,58 @@ export async function getBossData(
   }
 }
 
-/** 上传图片到当前招聘会话；不记录图片内容、令牌或完整上传响应。 */
+interface ImageUploadResponse {
+  code: number
+  message?: string
+  zpData?: {
+    metadata?: {
+      width?: number
+      height?: number
+    }
+    url?: string
+    tinyUrl?: string
+  }
+}
+
+/** 将 BOSS 上传响应转换为图片消息结构；字段不完整时交给下一个兼容端点处理。 */
+function toUploadedImage(response: ImageUploadResponse): UploadedImage | null {
+  const data = response.zpData
+  const width = Number(data?.metadata?.width)
+  const height = Number(data?.metadata?.height)
+  if (response.code !== 0 || !data?.url || !Number.isFinite(width) || !Number.isFinite(height)) {
+    return null
+  }
+  return {
+    tinyImage: {
+      // 新接口偶尔不返回缩略图地址，使用原图地址可保持消息结构完整。
+      url: data.tinyUrl || data.url,
+      width: 200,
+      height: 118,
+    },
+    originImage: {
+      url: data.url,
+      width,
+      height,
+    },
+  }
+}
+
+/** 读取上传接口的 JSON 响应；只保留状态和结构错误，不暴露响应正文。 */
+async function readUploadResponse(
+  response: Response,
+  endpointLabel: string,
+): Promise<ImageUploadResponse> {
+  if (!response.ok) {
+    throw new Error(`${endpointLabel}返回 HTTP ${response.status}`)
+  }
+  try {
+    return (await response.json()) as ImageUploadResponse
+  } catch {
+    throw new Error(`${endpointLabel}返回格式已变化`)
+  }
+}
+
+/** 上传图片到当前招聘会话；兼容 BOSS 新旧上传路径，不记录图片内容、令牌或完整响应。 */
 export async function uploadImage(securityId: string, file: File): Promise<UploadedImage> {
   const toast = useToast()
   const token = window?.Cookie.get('bst')
@@ -222,119 +273,52 @@ export async function uploadImage(securityId: string, file: File): Promise<Uploa
   params.append('source', 'chat_file')
   params.append('securityId', securityId)
 
-  const quickRes: {
-    code: number
-    message: string
-    zpData?: {
-      metadata: {
-        width: number
-        height: number
-        fileSize: number
-        contentMd5: string
-        originFilename: string
-        aigcMetadataBO: {
-          label: number
-          contentProducer: any
-          produceID: any
-          reserveCode1: any
-          contentPropagator: any
-          propagateID: any
-          reserveCode2: any
-          aigcempty: boolean
-          aigcnotEmpty: boolean
-        }
-      }
-      url: string
-      relativeUrl: string
-      source: string
-      tinyUrl: string
-      relativeTinyUrl: string
-      waterUrl: any
-      relativeWaterUrl: any
-      flagKey: any
-      fileName: any
-    }
-  } = await fetch('https://www.zhipin.com/wapi/zpupload/quicklyUpload', {
-    headers: {
-      zp_token: token,
-    },
-    referrer: 'https://www.zhipin.com/web/geek/chat',
-    body: params,
-    method: 'POST',
-  }).then((res) => res.json())
-  if (quickRes.code === 0 && quickRes.zpData && quickRes.zpData.url) {
-    return {
-      tinyImage: {
-        url: quickRes.zpData.tinyUrl,
-        width: 200,
-        height: 118,
+  const failures: string[] = []
+  try {
+    const quickResponse = await fetch('https://www.zhipin.com/wapi/zpupload/quicklyUpload', {
+      headers: {
+        zp_token: token,
       },
-      originImage: {
-        url: quickRes.zpData.url,
-        width: quickRes.zpData.metadata.width,
-        height: quickRes.zpData.metadata.height,
-      },
-    }
+      referrer: 'https://www.zhipin.com/web/geek/chat',
+      body: params,
+      method: 'POST',
+    })
+    const quickRes = await readUploadResponse(quickResponse, '快速上传接口')
+    const quickImage = toUploadedImage(quickRes)
+    if (quickImage) return quickImage
+    failures.push(`快速上传接口未命中或缺少字段(code=${String(quickRes.code)})`)
+  } catch (error) {
+    // 快速上传只是去重优化，失败后仍应继续尝试完整文件上传。
+    failures.push(error instanceof Error ? error.message : '快速上传接口请求失败')
   }
+
   const body = new FormData()
   body.append('securityId', securityId)
-
   body.append('source', 'chat_file')
   body.append('file', file, file.name)
 
-  const res: {
-    code: number
-    message: string
-    zpData: {
-      metadata: {
-        width: number
-        height: number
-        fileSize: number
-        contentMd5: string
-        originFilename: string
-        aigcMetadataBO: {
-          label: number
-          contentProducer: any
-          produceID: any
-          reserveCode1: any
-          contentPropagator: any
-          propagateID: any
-          reserveCode2: any
-          aigcnotEmpty: boolean
-          aigcempty: boolean
-        }
-      }
-      url: string
-      relativeUrl: string
-      source: string
-      tinyUrl: string
-      relativeTinyUrl: string
-      waterUrl: any
-      relativeWaterUrl: any
-      flagKey: any
-      fileName: any
+  const endpoints = [
+    { label: '新版上传接口', url: 'https://www.zhipin.com/wapi/zpupload/uploadSingle' },
+    { label: '旧版上传接口', url: 'https://www.zhipin.com/wapi/zpupload/image/uploadSingle' },
+  ]
+  for (const endpoint of endpoints) {
+    try {
+      const response = await fetch(endpoint.url, {
+        headers: {
+          zp_token: token,
+        },
+        referrer: 'https://www.zhipin.com/web/geek/chat',
+        body,
+        method: 'POST',
+      })
+      const result = await readUploadResponse(response, endpoint.label)
+      const image = toUploadedImage(result)
+      if (image) return image
+      // 仅保留错误码，不把服务端正文写入日志或任务结果。
+      failures.push(`${endpoint.label}拒绝或缺少字段(code=${String(result.code)})`)
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : `${endpoint.label}请求失败`)
     }
-  } = await fetch('https://www.zhipin.com/wapi/zpupload/image/uploadSingle', {
-    headers: {
-      zp_token: token,
-    },
-    referrer: 'https://www.zhipin.com/web/geek/chat',
-    body: body,
-    method: 'POST',
-  }).then((res) => res.json())
-  if (res.code !== 0) {
-    throw new Error('上传图片失败:' + res.message)
   }
-  return {
-    tinyImage: {
-      url: res.zpData.tinyUrl,
-      width: 200,
-      height: 118,
-    },
-    originImage: {
-      url: res.zpData.url,
-      width: res.zpData.metadata.width,
-      height: res.zpData.metadata.height,
-    },
-  }
+  throw new Error(`图片上传失败：${failures.join('；')}`)
 }
