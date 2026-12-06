@@ -82,7 +82,9 @@ const chatSource = readFileSync(
   'utf8',
 )
 assert.ok(applyingSource.includes('autoDelivery.value'), '招呼任务缺少自动投递开关保护')
-assert.ok(bossSource.includes("publish('chat'"), '自动投递缺少 BOSS 聊天发送通道')
+assert.ok(chatSource.includes("publish('chat'"), '自动投递缺少 BOSS 聊天发送通道')
+assert.ok(bossSource.includes('chat.send(payload, stanza.clientMid)'))
+assert.ok(bossSource.includes('chat.send(chat.msgBuilder.encode(image), stanza.clientMid)'))
 assert.ok(
   bossSource.includes('if (!this.conf.formData.autoDelivery.value)'),
   'BOSS 聊天发送未默认关闭',

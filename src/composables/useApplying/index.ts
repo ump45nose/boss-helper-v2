@@ -91,7 +91,7 @@ function meginResults(res: void | TaskResult | Array<TaskResult | void>): TaskRe
         draft: r.draft ?? acc.draft,
         updatedAt: r.updatedAt ?? acc.updatedAt,
       }
-    }, res[0] ?? {})
+    }, {})
   }
   return res
 }
@@ -209,7 +209,11 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     })
   }
 
-  const executeTask = async (task: Task<C, T, S>, data: WorkflowData<T, S>) => {
+  const executeTask = async (
+    task: Task<C, T, S>,
+    data: WorkflowData<T, S>,
+    onHandlerResult: (result: TaskResult) => void,
+  ) => {
     let res: TaskResult | void = undefined
     const isStop = () => status.value === 'stop'
     const handler = resolvedHandlers.get(task.id)
@@ -217,43 +221,25 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
 
     const fns = [...task.before, handler, ...task.after]
     for (const fn of fns) {
+      const run = () => fn({ helper, now: new Date() }, data)
+      let result: TaskResult | void
       try {
-        res = meginResults(
-          await fn(
-            {
-              helper,
-              now: new Date(),
-            },
-            data,
-          ),
-        )
-        if (res?.isSkip || isStop()) break
+        result = meginResults(await run())
       } catch (e) {
-        if (e instanceof DependencyMissingError) {
-          const dep = resolvedHandlers.get(e.taskId)
-          if (dep) {
-            await dep(
-              {
-                helper,
-                now: new Date(),
-              },
-              data,
-            )
-            res = meginResults(
-              await fn(
-                {
-                  helper,
-                  now: new Date(),
-                },
-                data,
-              ),
-            )
-            if (res?.isSkip || isStop()) break
-            continue
-          }
-        }
-        throw e
+        if (!(e instanceof DependencyMissingError)) throw e
+        const dep = resolvedHandlers.get(e.taskId)
+        if (!dep) throw e
+        await dep({ helper, now: new Date() }, data)
+        result = meginResults(await run())
       }
+      if (result) {
+        // 无返回值的 after hook 不得覆盖已确认的主要任务结果。
+        res = result
+        if (fn === handler) onHandlerResult(result)
+      }
+      // 投递请求已成功时必须完成去重 after hook，即使用户恰好点击了停止。
+      const mustFinishDelivery = task.id === '岗位投递' && res?.delivered === true
+      if (res?.isSkip || res?.status === 'error' || (isStop() && !mustFinishDelivery)) break
     }
     return res
   }
@@ -263,25 +249,53 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     try {
       let skipPipeline = false
       let published = false
+      const key = data.jobData.key
+      const wasPublished = () => published || data.state.delivery?.jobPublished === true
       for (const t of pipeline.value) {
+        const greetingWasSent =
+          data.state.delivery?.greetingSent === true ||
+          data.state.delivery?.greetingConfirmed === true
         let res: void | TaskResult = undefined
         try {
           if (isStop()) break
-          helper.jobResultMaps.set(data.jobData.key, {
+          helper.jobResultMaps.set(key, {
+            ...(wasPublished() ? helper.jobResultMaps.get(key) : {}),
             id: t.id,
-            status: t.state || 'running',
-            msg: t.stateMsg || '运行中',
+            status: wasPublished() ? 'success' : t.state || 'running',
+            msg: wasPublished()
+              ? `投递成功；${t.stateMsg || '后续处理中'}`
+              : t.stateMsg || '运行中',
             updatedAt: new Date().toISOString(),
           })
           // 到达岗位投递节点即代表通过筛选；投递失败仍应保留 eligible 统计。
           if (t.id === '岗位投递') {
             void helper.statistics.recordEvent('eligible', data.jobData.key)
           }
-          res = await executeTask(t, data)
+          res = await executeTask(t, data, (result) => {
+            if (
+              t.id !== '岗位投递' ||
+              result.delivered !== true ||
+              result.status !== 'success' ||
+              published
+            ) {
+              return
+            }
+            // 真实投递一经确认即计入成功；后续去重存储、招呼或图片失败不能抹掉此事实。
+            published = true
+            helper.jobResultMaps.set(key, {
+              ...result,
+              status: 'success',
+              updatedAt: new Date().toISOString(),
+            })
+            void helper.statistics.recordEvent('publish_success', key)
+          })
           if (res != null) {
             res.msg ??= t.label ?? t.id
             res.status ??= res.isSkip ? 'warn' : undefined
-            if (res.isSkip) {
+            if (res.isSkip || res.status === 'error') {
+              if (isStop()) {
+                errorMessage.value = `${res.reason ?? res.msg ?? '后续处理未确认'}；已停止后续岗位，请人工核对`
+              }
               skipPipeline = true
               break
             }
@@ -314,7 +328,8 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
           if (
             e instanceof RateLimitError ||
             errorText.includes('操作过于频繁') ||
-            /登录|token|验证码/i.test(errorText)
+            /登录|token|验证码/i.test(errorText) ||
+            (t.id === '岗位投递' && wasPublished())
           ) {
             status.value = 'stop'
           }
@@ -325,13 +340,27 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
               '连续错误达到3次，已停止后续岗位',
             )
           }
+          if (isStop()) {
+            errorMessage.value = `${errorText}；已停止后续岗位，请人工核对`
+          }
           skipPipeline = true
           break
         } finally {
           if (res != null) {
-            helper.jobResultMaps.set(data.jobData.key, {
-              ...(helper.jobResultMaps.get(data.jobData.key) ?? {}),
+            const followupFailed = wasPublished() && (res.isSkip || res.status === 'error')
+            helper.jobResultMaps.set(key, {
+              ...(helper.jobResultMaps.get(key) ?? {}),
               ...res,
+              ...(wasPublished()
+                ? {
+                    status: 'success',
+                    delivered: true,
+                    isSkip: false,
+                    msg: followupFailed
+                      ? `投递成功；后续处理失败（${t.label ?? t.id}）`
+                      : `投递成功；${res.msg ?? '后续处理中'}`,
+                  }
+                : {}),
               updatedAt: new Date().toISOString(),
             })
             if (res.status) {
@@ -356,27 +385,41 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
                 )
               }
             }
-            if (t.id === '岗位投递' && res.delivered === true) {
-              published = true
-              void helper.statistics.recordEvent('publish_success', data.jobData.key)
-            }
-            if (t.label === '打招呼' && res.status === 'success') {
-              void helper.statistics.recordEvent('greeting_success', `${data.jobData.key}:${t.id}`)
-            }
+          }
+          if (
+            t.id === '打招呼' &&
+            !greetingWasSent &&
+            (data.state.delivery?.greetingSent === true ||
+              data.state.delivery?.greetingConfirmed === true)
+          ) {
+            // 即使追加图片失败，已确认的文本招呼仍应计数；草稿与未确认发送不计数。
+            void helper.statistics.recordEvent('greeting_success', `${key}:${t.id}`)
           }
         }
       }
-      if (!skipPipeline) {
+      if (!skipPipeline && !isStop()) {
         consecutiveErrors = 0
-        const existingResult = helper.jobResultMaps.get(data.jobData.key)
-        helper.jobResultMaps.set(data.jobData.key, {
+        const existingResult = helper.jobResultMaps.get(key)
+        const completed = ['投递成功']
+        if (data.state.delivery?.greetingSent) completed.push('招呼已发送')
+        else if (existingResult?.draft) completed.push('招呼草稿已生成（未发送）')
+        if (data.state.delivery?.resumeImageSent) completed.push('图片简历已发送')
+        helper.jobResultMaps.set(key, {
           ...existingResult,
           status: 'success',
-          // 投递成功后继续展示草稿，但明确提示用户仍需人工发送。
-          msg: existingResult?.draft ? '投递成功；招呼草稿已生成（未发送）' : '投递成功',
+          msg: completed.join('；'),
           updatedAt: new Date().toISOString(),
         })
         helper.logs.info(data.jobData.jobName, '投递流程完成')
+      } else if (!skipPipeline && wasPublished()) {
+        helper.jobResultMaps.set(key, {
+          ...helper.jobResultMaps.get(key),
+          status: 'success',
+          delivered: true,
+          isSkip: false,
+          msg: '投递成功；后续处理已停止',
+          updatedAt: new Date().toISOString(),
+        })
       }
       return { published }
     } catch (e) {
@@ -532,6 +575,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
       stepMsg = `未知错误: ${e}`
     } finally {
       isStarting = false
+      if (errorMessage.value) stepMsg = errorMessage.value
       if (!stepMsg) {
         stepMsg = '投递结束'
         status.value = 'pending'

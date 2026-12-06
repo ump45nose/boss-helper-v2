@@ -1,7 +1,7 @@
 {
   "name": "boss-helper-v2",
   "displayName": "BossHelper V2",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": true,
   "description": "Boss直聘助手 V2：可观测筛选、AI 辅助和人工确认工作流",
   "type": "module",
@@ -16,6 +16,7 @@
     "build:firefox": "wxt build -b firefox",
     "build:edge": "wxt build -b edge",
     "smoke:v2": "node scripts/smoke-v2.mjs",
+    "test:chat-delivery": "bun test scripts/chat-delivery-stability.test.mjs",
     "zip": "run-p zip:chrome zip:firefox zip:edge",
     "zip:chrome": "wxt zip -b chrome",
     "zip:firefox": "wxt zip -b firefox",

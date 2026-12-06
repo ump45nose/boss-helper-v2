@@ -142,7 +142,13 @@ async function deliverGreeting<C extends HelperContext<C, T, S>, T, S>(
   const fallbackUsed = source === 'fallback'
   if (ctx.helper.conf.formData.autoDelivery.value) {
     // sendMessage 可能已经把文本/高级招呼图片发出；异常时不再尝试兜底，避免重复触达。
-    await ctx.helper.sendMessage(data, greeting)
+    try {
+      await ctx.helper.sendMessage(data, greeting)
+    } catch (error) {
+      // 未确认的发送（包括多条招呼部分成功）必须由用户核对，不再处理后续岗位。
+      ctx.helper.stop()
+      throw error
+    }
     if (ctx.helper.conf.formData.resumeImage.enable) {
       const resumeResult = await ctx.helper.sendResumeImage(data)
       if (!resumeResult.sent) {

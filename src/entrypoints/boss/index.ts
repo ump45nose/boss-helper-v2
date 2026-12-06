@@ -248,26 +248,6 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     }
   }
 
-  /** 发布单条 MQTT 消息并等待确认；超时或失败不重发，避免重复触达招聘者。 */
-  private async publishChatMessage(encoded: any, label: string): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      let settled = false
-      const timer = window.setTimeout(() => {
-        if (settled) return
-        settled = true
-        reject(new Error(`BOSS ${label}发送确认超时`))
-      }, 10_000)
-      // 聊天消息不能作为 MQTT retained message 留在 topic，避免页面重连后重复展示/触达。
-      this.geek!.client.publish('chat', encoded, { qos: 1, retain: false }, (error) => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(timer)
-        if (error) reject(new Error(`BOSS ${label}发送失败`))
-        else resolve()
-      })
-    })
-  }
-
   /**
    * 按用户显式开启的高风险开关按顺序发送文本/图片招呼语；关闭开关时绝不触发外部发送。
    * 发送使用仓库已有的 BOSS MQTT/protobuf 通道，不记录消息正文、图片、令牌或完整响应。
@@ -276,12 +256,16 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!this.conf.formData.autoDelivery.value) {
       throw new Error('自动投递未开启，招呼语保持人工确认')
     }
-    if (!this.geek?.client || !this.geek.msgBuilder) {
+    const chat = this.geek
+    if (!chat) {
       throw new Error('BOSS 聊天通道未就绪，已停止自动发送')
     }
     if (data.state.delivery?.greetingSent) {
       logger.info('跳过重复招呼发送', { jobKey: data.jobData.key })
       return
+    }
+    if (data.state.delivery?.greetingStarted) {
+      throw new Error('招呼已部分发送或发送结果未确认，请人工核对，不会自动重发')
     }
 
     const items =
@@ -298,18 +282,15 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!hasContent) {
       throw new Error('招呼语为空，已停止自动发送')
     }
+    await chat.connect()
     const securityId = data.rawData.boss?.data.securityId
     let sentAny = false
     for (const item of items) {
-      let encoded: any
-      let label = '招呼'
+      let text: string | undefined
+      let uploaded: Awaited<ReturnType<typeof uploadImage>> | undefined
       if (item.type === 'text') {
-        const text = item.content.trim()
+        text = item.content.trim()
         if (!text) continue
-        const message = this.geek.msgBuilder.createTextMessage(this.getMessageStanza(data), {
-          text,
-        })
-        encoded = this.geek.msgBuilder.encode(message)
       } else if (item.type === 'image') {
         if (!securityId) {
           throw new Error('招聘者会话安全标识缺失，无法发送招呼图片')
@@ -324,12 +305,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
         if (!file.type.startsWith('image/') || file.size > 2 * 1024 * 1024) {
           throw new Error('招呼图片格式不支持或超过2MiB')
         }
-        const uploaded = await uploadImage(securityId, file)
-        const message = this.geek.msgBuilder.createImageMessage(this.getMessageStanza(data), {
-          content: { iid: uploaded.iid ?? 0, ...uploaded },
-        })
-        encoded = this.geek.msgBuilder.encode(message)
-        label = '招呼图片'
+        uploaded = await uploadImage(securityId, file)
       } else {
         throw new Error('招呼语包含不支持的消息类型')
       }
@@ -341,7 +317,19 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
           this.conf.formData.delayMessageSending,
         ),
       )
-      await this.publishChatMessage(encoded, label)
+      // 只在尚未发布时恢复连接；使用当前会话构造消息，发送失败后不重试。
+      await chat.connect()
+      const stanza = this.getMessageStanza(data)
+      const message = uploaded
+        ? chat.msgBuilder.createImageMessage(stanza, {
+            content: { iid: uploaded.iid ?? 0, ...uploaded },
+          })
+        : chat.msgBuilder.createTextMessage(stanza, { text: text! })
+      const payload = chat.msgBuilder.encode(message)
+      // 在不可回滚的发送前锁住整组；后续消息/图片失败也不能重放已发送的部分。
+      data.state.delivery = { ...(data.state.delivery ?? {}), greetingStarted: true }
+      await chat.send(payload, stanza.clientMid)
+      data.state.delivery.greetingConfirmed = true
       sentAny = true
     }
     if (!sentAny) {
@@ -367,7 +355,8 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!config.image) {
       return { sent: false, reason: '未上传图片简历，请先在配置中上传', stop: true }
     }
-    if (!this.geek?.client || !this.geek.msgBuilder) {
+    const chat = this.geek
+    if (!chat) {
       return { sent: false, reason: 'BOSS 聊天通道未就绪', stop: true }
     }
     // 图片上传沿用 BOSS 详情接口返回的会话安全标识，避免把列表卡片标识误用于聊天上传。
@@ -377,6 +366,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     }
 
     try {
+      await chat.connect()
       const stored = await counter.getImage(config.image)
       if (!stored.success) {
         return { sent: false, reason: '图片简历本机副本不存在，请重新上传', stop: true }
@@ -393,10 +383,6 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
 
       // 图片上传与消息发送是两个不可回滚的 BOSS 操作；发送失败后停止，不自动重试。
       const uploaded = await uploadImage(securityId, file)
-      const image = this.geek.msgBuilder.createImageMessage(this.getMessageStanza(data), {
-        // BOSS 现有图片消息示例使用 iid=0；上传接口不一定返回 iid，因此保持兼容占位。
-        content: { iid: uploaded.iid ?? 0, ...uploaded },
-      })
       // 图片简历沿用消息发送的有界等待；这里只控制消息节奏，不模拟点击、滚动或其他页面事件。
       await delayWithJitter(
         resolveDelayRange(
@@ -404,7 +390,13 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
           this.conf.formData.delayMessageSending,
         ),
       )
-      await this.publishChatMessage(this.geek.msgBuilder.encode(image), '图片简历')
+      await chat.connect()
+      const stanza = this.getMessageStanza(data)
+      const image = chat.msgBuilder.createImageMessage(stanza, {
+        // BOSS 现有图片消息示例使用 iid=0；上传接口不一定返回 iid，因此保持兼容占位。
+        content: { iid: uploaded.iid ?? 0, ...uploaded },
+      })
+      await chat.send(chat.msgBuilder.encode(image), stanza.clientMid)
       data.state.delivery = { ...(data.state.delivery ?? {}), resumeImageSent: true }
       logger.info('自动图片简历发送成功', { jobKey: data.jobData.key })
       return { sent: true }
@@ -461,16 +453,15 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
 
       this.initNetConf()
       const contentElm = elm.querySelector<HTMLDivElement>('.recommend-result-inner')
-      if (!this.geek) {
-        try {
-          const chat = new GeekChatClientManager()
-          await chat.connect()
-          this.geek = chat
-        } catch (error) {
-          // 聊天是附加能力，连接失败不能阻断岗位筛选和投递。
-          const reason = error instanceof Error ? error.message : String(error)
-          logger.warn('聊天服务不可用，已降级为仅投递模式；刷新页面或重新登录后会重试', reason)
-        }
+      if (!this.geek && this.rootVue.$route.path === path) {
+        const chat = new GeekChatClientManager()
+        // 先保存管理器且不阻塞挂载，路由切换可立即取消尚未完成的握手。
+        this.geek = chat
+        void chat.connect().catch(() => {
+          if (this.geek === chat) {
+            logger.warn('聊天服务暂不可用，岗位筛选不受影响；聊天通道将重新连接')
+          }
+        })
       }
       this.appearanceWatchStop = watch(
         appearanceConf.value,
