@@ -46,6 +46,10 @@ export interface WorkflowState {
   delivery?: {
     jobPublished?: boolean
     greetingSent?: boolean
+    /** 任一招呼已尝试发送时锁住整组，部分成功或结果未知均需人工核对。 */
+    greetingStarted?: boolean
+    /** 至少一条招呼已获得业务回执，不代表整组全部发送完成。 */
+    greetingConfirmed?: boolean
     resumeImageSent?: boolean
   }
 }
