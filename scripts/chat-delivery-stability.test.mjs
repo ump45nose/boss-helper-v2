@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 
-import { computed, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
 // No real browser, BOSS requests, MQTT sockets, logs or persisted user data.
 class FakeClient extends EventEmitter {
@@ -38,6 +38,7 @@ class FakeClient extends EventEmitter {
 
 const clients = []
 const credentialRequests = []
+let fixtureDay = 0
 mock.module('mqtt', () => ({
   default: {
     connect: (_url, options) => {
@@ -49,11 +50,13 @@ mock.module('mqtt', () => ({
 }))
 mock.module('@/utils', () => ({
   getUuid: () => 'fake-uuid',
+  getCurDay: () => 'fixture-day-' + fixtureDay,
   delayWithJitter: async () => {},
   resolveDelayRange: (range, fallback) => range ?? fallback,
 }))
 mock.module('@/composables/usePipelineCache', () => ({ PipelineCacheManager: class {} }))
 const duplicateStorage = new Map()
+mock.module('@/utils/logger', () => ({ logger: { info() {}, warn() {}, error() {}, debug() {} } }))
 mock.module('@/message', () => ({
   counter: {
     async getImage() {
@@ -76,6 +79,8 @@ mock.module('../src/entrypoints/boss/requests.ts', () => ({
 const { GeekChatClientManager } = await import('../src/entrypoints/boss/chat/index.ts')
 const { useDeliveryWorkflow } = await import('../src/composables/useApplying/index.ts')
 const { TaskRegistry } = await import('../src/composables/useApplying/handles.ts')
+const { useStatistics, todayKey, statisticsEventsKey } = await import('../src/composables/useStatistics.ts')
+const { useHookVueData, useHookVueFn, waitForPageElement } = await import('../src/composables/useVue.ts')
 
 // Run the real page-context method without mounting Vue or starting the unlisted browser entrypoint.
 const contextSource = readFileSync(
@@ -108,6 +113,7 @@ function greetingContext(send) {
     send,
     msgBuilder: { createTextMessage: (_stanza, body) => body, encode: (body) => body },
   }
+  context.requirePageChat = () => context.geek
   return context
 }
 
@@ -116,11 +122,16 @@ const realGlobals = {
   window: globalThis.window,
   logger: globalThis.logger,
   computed: globalThis.computed,
+  document: globalThis.document,
+  location: globalThis.location,
+  setInterval: globalThis.setInterval,
+  clearInterval: globalThis.clearInterval,
   setTimeout: globalThis.setTimeout,
   clearTimeout: globalThis.clearTimeout,
 }
 let timers
 let nextTimer
+let intervals
 const managers = []
 
 function credential(id) {
@@ -131,7 +142,9 @@ beforeEach(() => {
   clients.length = 0
   credentialRequests.length = 0
   duplicateStorage.clear()
+  fixtureDay++
   timers = new Map()
+  intervals = new Map()
   nextTimer = 0
   globalThis.setTimeout = (fn, ms, ...args) => {
     const id = ++nextTimer
@@ -139,6 +152,12 @@ beforeEach(() => {
     return id
   }
   globalThis.clearTimeout = (id) => timers.delete(id)
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const id = ++nextTimer
+    intervals.set(id, { ms, run: () => fn(...args) })
+    return id
+  }
+  globalThis.clearInterval = (id) => intervals.delete(id)
   globalThis.fetch = async (_url, { signal } = {}) => {
     credentialRequests.push(signal)
     return credential(credentialRequests.length)
@@ -160,7 +179,7 @@ function manager() {
 }
 
 async function until(predicate) {
-  for (let i = 0; i < 30 && !predicate(); i++) await Promise.resolve()
+  for (let i = 0; i < 120 && !predicate(); i++) await Promise.resolve()
   expect(predicate()).toBe(true)
 }
 
@@ -449,6 +468,7 @@ async function fakeWorkflow(followup, afterHook, count = 2, deliveryFn, resumeIm
     },
     statistics: {
       todayData: { success: 0, tasks: {} },
+      async updateStatistics() {},
       async recordEvent(name, key) {
         if (events.some((event) => event[0] === name && event[1] === key)) return false
         events.push([name, key])
@@ -683,4 +703,263 @@ test('stopping during a confirmed delivery still records dedup, without follow-u
   expect([...dedup]).toEqual(['fixture-0'])
   expect(helper.statistics.todayData.success).toBe(1)
   expect(helper.jobResultMaps.get('fixture-0').msg).toInclude('后续处理已停止')
+})
+
+// Execute the actual context class, including its private page lifecycle and real Vue hooks,
+// with a synthetic DOM and MQTT transport. No browser/network/storage outside this fixture.
+const bossClassStart = contextSource.indexOf('export class BossHelperCtx')
+const bossClassEnd = contextSource.indexOf('// function shouldCaptureChatSocket', bossClassStart)
+const bossClassCode = new Bun.Transpiler({ loader: 'ts' }).transformSync(
+  contextSource.slice(bossClassStart, bossClassEnd).replace('export class', 'class'),
+)
+
+function pageContext({ hasDOM = true, hasVue = true } = {}) {
+  const calls = { starts: 0, stops: 0, uploads: 0 }
+  const originalVue = {
+    pageVo: { page: 1 }, hasMore: true, jobDetail: {}, jobList: [],
+    searchJobAction() {}, clickJobCardAction() {},
+  }
+  const originalDescriptor = Object.getOwnPropertyDescriptor(originalVue, 'pageVo')
+  const page = {
+    __vue__: hasVue ? originalVue : null,
+    firstChild: null,
+    insertBefore(el) {
+      this.firstChild = el
+      el.isConnected = true
+    },
+    querySelector() { return null },
+  }
+  const document = {
+    page: hasDOM ? page : null,
+    querySelector() { return this.page },
+    createElement() {
+      return {
+        isConnected: false,
+        remove() { this.isConnected = false },
+      }
+    },
+  }
+  globalThis.document = document
+  globalThis.location = { pathname: '/web/geek/jobs', href: 'https://fixture/web/geek/jobs' }
+  const fixture = {
+    HelperContext: class {
+      workflow = {
+        stop() { calls.stops++ },
+        async executeAll() { calls.starts++ },
+      }
+      conf = { formData: { autoDelivery: { value: true }, resumeImage: { enable: true, image: 'fixture' } } }
+      statistics = { async recordEvent() {} }
+      initNetConf() {}
+    },
+    ref, reactive, watch,
+    useHookVueData, useHookVueFn, waitForPageElement,
+    initSearch: useHookVueFn('fixture', ['searchJobAction', 'onSearch']),
+    initChange: useHookVueFn('fixture', 'searchJobAction'),
+    removeAd() {},
+    BOSS_HELPER_V2_DOM: { job: 'fixture-job' },
+    appearanceConf: ref({}),
+    GeekChatClientManager: class extends GeekChatClientManager {
+      constructor() {
+        super()
+        managers.push(this)
+      }
+    },
+    counter: { async getImage() { return { success: true, buffer: [1], name: 'fixture.png', type: 'image/png' } } },
+    async uploadImage() { calls.uploads++; return { url: 'fixture', width: 1, height: 1 } },
+    delayWithJitter: async () => {},
+    resolveDelayRange: () => 0,
+    logger: globalThis.logger,
+  }
+  const Context = new Function(...Object.keys(fixture), bossClassCode + ';return BossHelperCtx')(...Object.values(fixture))
+  const ctx = new Context()
+  // BOSS router's root path may not equal the browser's committed job route.
+  ctx.rootVue = { $route: { path: '/stale-router-path' } }
+  return { ctx, calls, page, document, originalVue, originalDescriptor }
+}
+
+function imageJob() {
+  return {
+    jobData: { key: 'fixture-image' },
+    state: {},
+    rawData: {
+      boss: { data: { bossId: 16, securityId: 'fixture' } },
+      detail: { bossInfo: { bossSource: 0 } },
+      jobitem: { encryptBossId: 'fixture' },
+    },
+  }
+}
+
+test('initial or refreshed jobs mount creates chat despite a stale root Vue route, and image waits for handshake', async () => {
+  const { ctx, calls, page } = pageContext()
+  await ctx.onMount()
+  expect(page.firstChild.isConnected).toBe(true)
+  const data = imageJob()
+  const sending = ctx.sendResumeImage(data)
+  await until(() => clients.length === 1)
+  expect(calls.uploads).toBe(0)
+  clients[0].accept()
+  await until(() => clients[0].publications.length === 1)
+  receipt(ctx.geek, clients[0], ctx.messageSequence, 101)
+  expect(await sending).toEqual({ sent: true })
+  expect(data.state.delivery.resumeImageSent).toBe(true)
+  await ctx.sendResumeImage(data)
+  expect(clients[0].publications).toHaveLength(1)
+  await ctx.onMount('/web/geek/chat')
+})
+
+test('jobs → native chat → jobs releases hook and socket, and remounts a distinct channel', async () => {
+  const { ctx, page, originalVue, originalDescriptor } = pageContext()
+  await ctx.onMount('/web/geek/jobs')
+  const oldElement = page.firstChild
+  const oldChat = ctx.geek
+  await until(() => clients.length === 1)
+  clients[0].accept()
+  await oldChat.connect()
+
+  await ctx.onMount('/web/geek/chat')
+  expect(ctx.geek).toBeNull()
+  expect(oldElement.isConnected).toBe(false)
+  expect(Object.getOwnPropertyDescriptor(originalVue, 'pageVo')).toEqual(originalDescriptor)
+  expect(clients[0].ended).toBe(1)
+  expect(intervals.size).toBe(0)
+
+  await ctx.onMount('/web/geek/jobs')
+  const newChat = ctx.geek
+  expect(newChat).not.toBe(oldChat)
+  expect(page.firstChild).not.toBe(oldElement)
+  await until(() => clients.length === 2)
+  clients[1].accept()
+  await newChat.connect()
+  await ctx.onMount('/web/geek/jobs') // same route reuses bindings
+  expect(ctx.geek).toBe(newChat)
+  await ctx.onMount('/web/geek/chat')
+})
+
+test('leaving while waiting for jobs DOM cancels the waiter without blocking the returned job page', async () => {
+  const { ctx, page, document, calls } = pageContext({ hasDOM: false })
+  const oldMount = ctx.onMount('/web/geek/jobs')
+  const oldStart = ctx.start()
+  expect(intervals.size).toBe(1)
+  await ctx.onMount('/web/geek/chat')
+  expect(intervals.size).toBe(0)
+  expect(timers.size).toBe(0)
+  document.page = page
+  await ctx.onMount('/web/geek/job-recommend')
+  await oldMount
+  await oldStart
+  expect(calls.starts).toBe(0)
+  expect(page.firstChild.isConnected).toBe(true)
+  expect(ctx.geek).not.toBeNull()
+  expect(credentialRequests).toHaveLength(1)
+  await ctx.onMount('/web/geek/chat')
+})
+
+test('start during unfinished Vue hooks waits until ready, and canceled hooks cannot restore old page', async () => {
+  const { ctx, page, originalVue, calls } = pageContext({ hasVue: false })
+  const first = ctx.onMount('/web/geek/jobs')
+  const start = ctx.start()
+  await until(() => intervals.size === 1)
+  expect(calls.starts).toBe(0)
+  expect(page.firstChild).toBeNull()
+  await ctx.onMount('/web/geek/chat')
+  expect(intervals.size).toBe(0)
+  await first
+  await start
+  expect(calls.starts).toBe(0)
+  page.__vue__ = originalVue
+  const next = ctx.onMount('/web/geek/jobs')
+  const nextStart = ctx.start()
+  await next
+  await nextStart
+  expect(calls.starts).toBe(1)
+  await ctx.onMount('/web/geek/chat')
+  expect(ctx.geek).toBeNull()
+})
+
+test('leaving during image handshake cancels send and never borrows new page chat', async () => {
+  const { ctx, calls } = pageContext()
+  await ctx.onMount('/web/geek/jobs')
+  const sending = ctx.sendResumeImage(imageJob())
+  await until(() => clients.length === 1)
+  await ctx.onMount('/web/geek/chat')
+  await ctx.onMount('/web/geek/jobs')
+  expect(await sending).toMatchObject({ sent: false, stop: true })
+  expect(calls.uploads).toBe(0)
+  expect(clients[0].publications).toHaveLength(0)
+  await ctx.onMount('/web/geek/chat')
+})
+
+test('an unconfirmed image cannot be replayed on the same job', async () => {
+  const { ctx, calls } = pageContext()
+  await ctx.onMount()
+  const data = imageJob()
+  const sending = ctx.sendResumeImage(data)
+  await until(() => clients.length === 1)
+  clients[0].accept()
+  await until(() => clients[0].publications.length === 1)
+  await runTimer(15000)
+  expect(await sending).toMatchObject({ sent: false, stop: true })
+  expect(await ctx.sendResumeImage(data)).toMatchObject({ sent: false, stop: true })
+  expect(data.state.delivery.resumeImageStarted).toBe(true)
+  expect(calls.uploads).toBe(1)
+  expect(clients[0].publications).toHaveLength(1)
+  await ctx.onMount('/web/geek/chat')
+})
+
+test('statistics restore previously confirmed events even when the old summary was zero, and count is shared with workflow', async () => {
+  const date = 'fixture-day-' + fixtureDay
+  duplicateStorage.set(todayKey, { date, total: 0, success: 0, tasks: {} })
+  duplicateStorage.set(statisticsEventsKey + '-' + date, ['publish_success:a', 'publish_success:b', 'seen:a'])
+  const statistics = useStatistics()
+  const a = statistics.updateStatistics()
+  const b = statistics.recordEvent('seen', 'c')
+  await Promise.all([a, b])
+  expect(statistics.todayData.success).toBe(2)
+  expect(await statistics.recordEvent('publish_success', 'a')).toBe(false)
+  await statistics.recordEvent('publish_success', 'c')
+  expect(statistics.todayData.success).toBe(3)
+  expect(duplicateStorage.get(todayKey).success).toBe(3)
+  const { workflow, helper, calls, raw } = await fakeWorkflow(async () => {})
+  helper.statistics = statistics
+  helper.conf.formData.deliveryLimit.value = 3
+  await workflow.executeAll(raw)
+  expect(calls).toHaveLength(0)
+})
+
+test('starting before statistics load honors the restored cap and stop during initialization never starts delivery', async () => {
+  const { workflow, helper, calls, raw } = await fakeWorkflow(async () => {})
+  let finish
+  helper.statistics.updateStatistics = () => new Promise((resolve) => { finish = resolve })
+  helper.conf.formData.deliveryLimit.value = 1
+  const execution = workflow.executeAll(raw)
+  helper.statistics.todayData.success = 1
+  finish()
+  await execution
+  expect(calls).toHaveLength(0)
+
+  const next = workflow.executeAll(raw)
+  helper.stop()
+  helper.statistics.todayData.success = 0
+  finish()
+  await next
+  expect(calls).toHaveLength(0)
+  expect(workflow.status.value).toBe('stop')
+})
+
+test('an already-open tab reloads shared confirmed deliveries before its next batch', async () => {
+  const date = 'fixture-day-' + fixtureDay
+  const statistics = useStatistics()
+  await statistics.updateStatistics()
+  expect(statistics.todayData.success).toBe(0)
+
+  // A different tab confirmed these deliveries after this context had initialized.
+  duplicateStorage.set(todayKey, { date, success: 1, total: 1, tasks: {} })
+  duplicateStorage.set(statisticsEventsKey + '-' + date, ['publish_success:another-1', 'publish_success:another-2'])
+  const { workflow, helper, calls, raw } = await fakeWorkflow(async () => {})
+  helper.statistics = statistics
+  helper.conf.formData.deliveryLimit.value = 2
+  await workflow.executeAll(raw)
+  expect(calls).toHaveLength(0)
+  expect(statistics.todayData.success).toBe(2)
+  expect(await statistics.recordEvent('publish_success', 'another-1')).toBe(false)
 })
