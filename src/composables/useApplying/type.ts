@@ -50,6 +50,8 @@ export interface WorkflowState {
     greetingStarted?: boolean
     /** 至少一条招呼已获得业务回执，不代表整组全部发送完成。 */
     greetingConfirmed?: boolean
+    /** 已尝试发布图片，未获得业务回执时禁止自动重发。 */
+    resumeImageStarted?: boolean
     resumeImageSent?: boolean
   }
 }

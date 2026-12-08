@@ -271,6 +271,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
           if (t.id === '岗位投递') {
             void helper.statistics.recordEvent('eligible', data.jobData.key)
           }
+          let publicationWrite: Promise<boolean> | undefined
           res = await executeTask(t, data, (result) => {
             if (
               t.id !== '岗位投递' ||
@@ -287,8 +288,11 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
               status: 'success',
               updatedAt: new Date().toISOString(),
             })
-            void helper.statistics.recordEvent('publish_success', key)
+            publicationWrite = helper.statistics.recordEvent('publish_success', key)
+            // 去重 after hook 即使在计数写入异常时也必须完成。
+            void publicationWrite.catch(() => {})
           })
+          await publicationWrite
           if (res != null) {
             res.msg ??= t.label ?? t.id
             res.status ??= res.isSkip ? 'warn' : undefined
@@ -445,7 +449,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     let stepMsg = ''
     errorMessage.value = null
     // 只统计本次工作流实际完成“岗位投递”的成功次数，避免异步统计写入滞后影响长等待和每日上限。
-    const startingSuccess = helper.statistics.todayData.success
+    let startingSuccess = 0
     let sessionPublished = 0
     let publishedSinceLongPause = 0
     const pauseConfig = helper.conf.formData.batchPause
@@ -459,9 +463,15 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
       Math.max(helper.statistics.todayData.success, startingSuccess + sessionPublished)
 
     try {
-      await rebuild()
       status.value = 'running'
+      await helper.statistics.updateStatistics()
+      startingSuccess = helper.statistics.todayData.success
+      await rebuild()
       const isStop = () => status.value === 'stop'
+      if (isStop()) {
+        stepMsg = '投递已停止'
+        return
+      }
       while (status.value === 'running') {
         if (helper.jobList.value.length === 0) {
           stepMsg = '没有职位可投递'

@@ -4,11 +4,10 @@ import { computed, onMounted, ref } from 'vue'
 import Alert from '@/components/Alert.vue'
 import { useConf } from '@/composables/conf'
 import { useHelper } from '@/composables/useHelper'
-import { useStatistics } from '@/composables/useStatistics'
 
 const ctx = useHelper()
 
-const statistics = useStatistics()
+const statistics = ctx.statistics
 
 // const { next, page } = usePager()
 const conf = useConf()

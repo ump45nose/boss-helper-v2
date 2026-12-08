@@ -5,7 +5,7 @@ import { appearanceConf, useConf } from '@/composables/conf'
 import { createLazyObject, isInitialized, WorkflowData } from '@/composables/useApplying/type'
 import { HelperContext, JobData } from '@/composables/useHelper'
 import { AlertItem, ConfigAccordionItem, ResumeImageSendResult } from '@/composables/useHelper/type'
-import { getRootVue, useHookVueData, useHookVueFn } from '@/composables/useVue'
+import { getRootVue, useHookVueData, useHookVueFn, waitForPageElement } from '@/composables/useVue'
 import { run } from '@/index'
 import { counter, initCounter } from '@/message'
 import { FormDataInput } from '@/types/formData'
@@ -133,6 +133,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
   /** 当前已绑定的路由和进行中的挂载任务，防止异步路由回调并发重挂载。 */
   private mountedPath: string | null = null
   private mountPromise: Promise<void> | null = null
+  private pageLifetime: AbortController | null = null
   label = 'Boss直聘'
   key = 'boss'
 
@@ -219,10 +220,27 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
   }
 
   async start() {
+    const lifetime = this.pageLifetime
+    if (!lifetime) return
+    await this.mountPromise
+    if (lifetime.signal.aborted || !BossHelperCtx.instance?.isConnected) return
     if (!this.workflow) {
       this.workflow = await bossWorkflow(this)
     }
+    if (lifetime.signal.aborted) return
     await this.workflow.executeAll(this._jobDataMap)
+  }
+
+  /** 仅为当前职位页面建立通道，旧页面的发送不能借用新页面的连接。 */
+  private requirePageChat(): GeekChatClientManager {
+    if (
+      !this.pageLifetime ||
+      this.pageLifetime.signal.aborted ||
+      !BossHelperCtx.instance?.isConnected
+    ) {
+      throw new Error('BOSS 职位页面已离开，已停止自动发送')
+    }
+    return (this.geek ??= new GeekChatClientManager())
   }
 
   /** 为每条 BOSS 聊天消息分配单调递增的临时 ID。 */
@@ -256,10 +274,6 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!this.conf.formData.autoDelivery.value) {
       throw new Error('自动投递未开启，招呼语保持人工确认')
     }
-    const chat = this.geek
-    if (!chat) {
-      throw new Error('BOSS 聊天通道未就绪，已停止自动发送')
-    }
     if (data.state.delivery?.greetingSent) {
       logger.info('跳过重复招呼发送', { jobKey: data.jobData.key })
       return
@@ -282,6 +296,8 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!hasContent) {
       throw new Error('招呼语为空，已停止自动发送')
     }
+    const signal = this.pageLifetime?.signal
+    const chat = this.requirePageChat()
     await chat.connect()
     const securityId = data.rawData.boss?.data.securityId
     let sentAny = false
@@ -305,6 +321,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
         if (!file.type.startsWith('image/') || file.size > 2 * 1024 * 1024) {
           throw new Error('招呼图片格式不支持或超过2MiB')
         }
+        await chat.connect()
         uploaded = await uploadImage(securityId, file)
       } else {
         throw new Error('招呼语包含不支持的消息类型')
@@ -316,6 +333,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
           this.conf.formData.delayRanges?.message,
           this.conf.formData.delayMessageSending,
         ),
+        () => signal?.aborted === true,
       )
       // 只在尚未发布时恢复连接；使用当前会话构造消息，发送失败后不重试。
       await chat.connect()
@@ -355,9 +373,8 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     if (!config.image) {
       return { sent: false, reason: '未上传图片简历，请先在配置中上传', stop: true }
     }
-    const chat = this.geek
-    if (!chat) {
-      return { sent: false, reason: 'BOSS 聊天通道未就绪', stop: true }
+    if (data.state.delivery?.resumeImageStarted) {
+      return { sent: false, reason: '图片简历发送结果未确认，请人工核对，不会自动重发', stop: true }
     }
     // 图片上传沿用 BOSS 详情接口返回的会话安全标识，避免把列表卡片标识误用于聊天上传。
     const securityId = data.rawData.boss?.data.securityId
@@ -366,6 +383,8 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     }
 
     try {
+      const signal = this.pageLifetime?.signal
+      const chat = this.requirePageChat()
       await chat.connect()
       const stored = await counter.getImage(config.image)
       if (!stored.success) {
@@ -382,6 +401,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
       }
 
       // 图片上传与消息发送是两个不可回滚的 BOSS 操作；发送失败后停止，不自动重试。
+      await chat.connect()
       const uploaded = await uploadImage(securityId, file)
       // 图片简历沿用消息发送的有界等待；这里只控制消息节奏，不模拟点击、滚动或其他页面事件。
       await delayWithJitter(
@@ -389,6 +409,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
           this.conf.formData.delayRanges?.message,
           this.conf.formData.delayMessageSending,
         ),
+        () => signal?.aborted === true,
       )
       await chat.connect()
       const stanza = this.getMessageStanza(data)
@@ -396,6 +417,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
         // BOSS 现有图片消息示例使用 iid=0；上传接口不一定返回 iid，因此保持兼容占位。
         content: { iid: uploaded.iid ?? 0, ...uploaded },
       })
+      data.state.delivery = { ...(data.state.delivery ?? {}), resumeImageStarted: true }
       await chat.send(chat.msgBuilder.encode(image), stanza.clientMid)
       data.state.delivery = { ...(data.state.delivery ?? {}), resumeImageSent: true }
       logger.info('自动图片简历发送成功', { jobKey: data.jobData.key })
@@ -411,11 +433,19 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
   /**
    * 绑定当前路由的职位页面；同一路由复用挂载结果，不同路由先释放旧页面资源。
    */
-  async onMount(path = this.rootVue.$route.path) {
-    if (this.mountPromise) return this.mountPromise
-    if (this.mountedPath === path && BossHelperCtx.instance?.isConnected) return
+  async onMount(path = location.pathname) {
+    if (this.mountedPath === path) {
+      if (this.mountPromise) return this.mountPromise
+      if (BossHelperCtx.instance?.isConnected) return
+    }
 
-    const mount = this.mountPage(path)
+    // 路由变化立即取消旧页面的挂载和连接，不能复用聊天页的 DOM 等待任务。
+    this.disposePageBindings()
+    if (/(?:^|\/)chat(?:\/|$)/.test(path)) return
+    const lifetime = new AbortController()
+    this.pageLifetime = lifetime
+    this.mountedPath = path
+    const mount = this.mountPage(lifetime.signal)
     this.mountPromise = mount
     try {
       await mount
@@ -425,44 +455,39 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
   }
 
   /**
-   * 执行一次页面挂载，并将页面特有的 hook、监听和自定义元素纳入同一生命周期。
+   * 执行一次页面挂载；等待 DOM 和 Vue 字段均可取消，只有本次路由才有权挂载。
    */
-  private async mountPage(path: string): Promise<void> {
-    await this.disposePageBindings()
+  private async mountPage(signal: AbortSignal): Promise<void> {
     try {
-      // TODO: 移除menu, 可能导致nuxtui实例冲突
-      // if (!document.querySelector('boss-helper-menu')) {
-      //   const menuElement = document.createElement('boss-helper-menu')
-      //   document.body.appendChild(menuElement)
-      // }
-      const elm = await elmGetter.get(
+      // Vue router 的 afterHooks 在 DOM 更新前触发时，先等原站渲染，避免绑定旧路由的组件。
+      if (typeof this.rootVue?.$nextTick === 'function') await this.rootVue.$nextTick()
+      signal.throwIfAborted()
+      const elm = await waitForPageElement(
         '.job-search-wrapper,.job-recommend-main,.page-jobs .page-jobs-main',
+        signal,
       )
+      signal.throwIfAborted()
+
+      await this._initPage(signal)
+      await this._initPageChange(signal)
+      await this._initJobDetail(signal)
+      await this._initClickJobCardAction(signal)
+      await this._initJobList(signal)
+      signal.throwIfAborted()
 
       const appElement = document.createElement(BOSS_HELPER_V2_DOM.job)
       BossHelperCtx.instance = appElement
+      // 通道先于助手入口建立，不依赖 Vue router 对象里的 path 与实际路径恰好相等。
+      const chat = (this.geek = new GeekChatClientManager())
       elm.insertBefore(appElement, elm.firstChild)
-      this.mountedPath = path
       removeAd()
-
-      await this._initPage()
-      await this._initPageChange()
-      await this._initJobDetail()
-      await this._initClickJobCardAction()
-      await this._initJobList()
-
+      void chat.connect().catch(() => {
+        if (this.geek === chat) {
+          logger.warn('聊天服务暂不可用，岗位筛选不受影响；聊天通道将重新连接')
+        }
+      })
       this.initNetConf()
       const contentElm = elm.querySelector<HTMLDivElement>('.recommend-result-inner')
-      if (!this.geek && this.rootVue.$route.path === path) {
-        const chat = new GeekChatClientManager()
-        // 先保存管理器且不阻塞挂载，路由切换可立即取消尚未完成的握手。
-        this.geek = chat
-        void chat.connect().catch(() => {
-          if (this.geek === chat) {
-            logger.warn('聊天服务暂不可用，岗位筛选不受影响；聊天通道将重新连接')
-          }
-        })
-      }
       this.appearanceWatchStop = watch(
         appearanceConf.value,
         (v) => {
@@ -475,31 +500,36 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
         { immediate: true },
       )
     } catch (error) {
-      // 任一页面字段绑定失败都回滚已经挂载的元素和 setter，允许后续路由重试。
-      await this.disposePageBindings()
+      // 被取消的旧挂载不得清理新页面的资源。
+      if (signal.aborted) return
+      this.disposePageBindings()
       throw error
     }
   }
 
-  /**
-   * 释放路由绑定资源，并停止正在使用旧页面数据的投递流程。
-   */
-  private async disposePageBindings(): Promise<void> {
+  private registerPageHook(cleanup: () => void, signal: AbortSignal) {
+    if (signal.aborted) {
+      cleanup()
+      signal.throwIfAborted()
+    }
+    this.pageHookCleanups.push(cleanup)
+  }
+
+  /** 释放同步完成，旧异步挂载或握手随后返回也不能恢复页面绑定。 */
+  private disposePageBindings(): void {
+    this.pageLifetime?.abort(new Error('BOSS 职位页面已离开'))
+    this.pageLifetime = null
+    this.mountPromise = null
+    this.mountedPath = null
     this.workflow?.stop()
     this.appearanceWatchStop?.()
     this.appearanceWatchStop = null
     for (const cleanup of this.pageHookCleanups.splice(0)) cleanup()
-    if (this.geek) {
-      try {
-        await this.geek.disconnect()
-      } catch (error) {
-        logger.error('聊天服务关闭失败', error)
-      }
-      this.geek = null
-    }
+    const chat = this.geek
+    this.geek = null
+    if (chat) void chat.disconnect().catch(() => logger.warn('聊天服务关闭失败'))
     BossHelperCtx.instance?.remove()
     BossHelperCtx.instance = null
-    this.mountedPath = null
   }
   getConfigItems() {
     const conf = useConf()
@@ -783,7 +813,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     }
     this.jobMaps.set(key, job)
   }
-  async _initJobList() {
+  async _initJobList(signal: AbortSignal) {
     const cleanup = await useHookVueData(
       '#wrap .page-job-wrapper,.job-recommend-main,.page-jobs-main',
       'jobList',
@@ -830,50 +860,53 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
           })
         })
       },
-    )()
-    this.pageHookCleanups.push(cleanup)
+    )(signal)
+    this.registerPageHook(cleanup, signal)
   }
 
-  async _initPage() {
+  async _initPage(signal: AbortSignal) {
     const pageCleanup = await useHookVueData(
       '#wrap .page-job-wrapper,.job-recommend-main,.page-jobs-main',
       'pageVo',
       this._page,
-    )()
-    this.pageHookCleanups.push(pageCleanup)
+    )(signal)
+    this.registerPageHook(pageCleanup, signal)
     const hasMoreCleanup = await useHookVueData(
       '#wrap .page-job-wrapper,.job-recommend-main,.page-jobs-main',
       'hasMore',
       this._pageHasMore,
-    )()
-    this.pageHookCleanups.push(hasMoreCleanup)
+    )(signal)
+    this.registerPageHook(hasMoreCleanup, signal)
   }
 
-  async _initJobDetail() {
+  async _initJobDetail(signal: AbortSignal) {
     const cleanup = await useHookVueData(
       '#wrap .page-job-wrapper,.job-recommend-main,.page-jobs-main',
       'jobDetail',
       this._jobDetail,
-    )()
-    this.pageHookCleanups.push(cleanup)
+    )(signal)
+    this.registerPageHook(cleanup, signal)
   }
 
-  async _initPageChange() {
+  async _initPageChange(signal: AbortSignal) {
     let pc =
       location.href.includes('/web/geek/job-recommend') || location.href.includes('/web/geek/jobs')
-        ? await initSearch()
-        : await initChange()
+        ? await initSearch(signal)
+        : await initChange(signal)
+    signal.throwIfAborted()
     if (!pc) {
       throw new Error('pageChange is undefined')
     }
     this._pageChange = pc
   }
 
-  async _initClickJobCardAction() {
-    this._clickJobCardAction = await useHookVueFn(
+  async _initClickJobCardAction(signal: AbortSignal) {
+    const action = await useHookVueFn(
       '#wrap .page-job-wrapper,.job-recommend-main,.page-jobs-main',
       'clickJobCardAction',
-    )()
+    )(signal)
+    signal.throwIfAborted()
+    this._clickJobCardAction = action
   }
 }
 
